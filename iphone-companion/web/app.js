@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 let current = null, searchTimer, requestNumber = 0, authGeneration = 0, signedInRole = null;
+let memoryVersion = 1;
 let semanticQuery = '';
 const processingNames = {extract: '原件已保存，正在后台提取文字', queued: '已保存，等待后台处理', classifying: '已保存，正在分类；低置信度时由 DeepSeek 复判', syncing: '已保存，正在同步记忆', failed: '已保存，后台处理失败，可重试'};
 let processingTimer;
@@ -16,6 +17,7 @@ function clearPrivateUI() {
   clearTimeout(processingTimer);
   clearTimeout(searchTimer);
   semanticQuery = '';
+  memoryVersion = 1;
   $('memory-search').reset();
   $('memory-search-status').hidden = true;
   authGeneration++; requestNumber++; current = null; signedInRole = null;
@@ -36,8 +38,7 @@ function clearPrivateUI() {
     $(id).hidden = true;
     $(id).textContent = '';
   }
-  $('experiment-answer').hidden = true;
-  $('experiment-answer-text').textContent = '';
+  clearExperimentAnswer();
   $('graph-database').replaceChildren();
   $('graph-source').hidden = true;
   $('graph-source').onclick = null;
@@ -62,8 +63,9 @@ for (const name of tabs) $('tab-' + name).onclick = () => {
 
 async function openWorkspace() {
   try {
-    const { user } = await api('/api/me');
+    const { user, memory_version } = await api('/api/me');
     signedInRole = user.role;
+    memoryVersion = memory_version;
     const admin = user.role === 'admin';
     for (const name of ['admin', 'experiment', 'experiment-search']) $('tab-' + name).hidden = !admin;
     $('tab-workflows').hidden = false;
@@ -73,6 +75,9 @@ async function openWorkspace() {
     const graphViews = admin
       ? [['实验记录 · 事件', 'episodic'], ['实验记录 · 偏好与概念', 'semantic']]
       : [['我的事件', 'personal-episodic'], ['我的偏好与概念', 'personal-semantic']];
+    if (!admin && memoryVersion === 2) {
+      graphViews.unshift(['我的事件 · HGP v2', 'v2-episodic'], ['我的偏好与概念 · HGP v2', 'v2-semantic']);
+    }
     $('graph-database').replaceChildren(...graphViews.map(([label, value]) => new Option(label, value)));
     $('graph-scope-label').textContent = admin ? '评测用户' : '数据空间';
     $('account-name').textContent = user.name + (admin ? ' · 管理员' : ' · 个人记忆库');
@@ -198,10 +203,12 @@ function updateAdditionalLabels(labels) {
   }
 }
 $('feedback-label').onchange = () => updateAdditionalLabels();
-function detail(item) {
+function detail(item, syncMessage = '') {
   const newRecord = !$('detail').open || current?.id !== item.id;
   const extractionComplete = !newRecord && !current.draft && item.draft;
   if (newRecord) {
+    $('detail-sync-status').hidden = true;
+    $('detail-sync-status').textContent = '';
     $('feedback-panel').open = false;
     $('feedback-status').textContent = '';
     $('detail-ocr').open = false;
@@ -230,6 +237,14 @@ function detail(item) {
     : result?.uncertain ? '分类置信度低，暂留在记忆库'
     : eligible ? '可同步到个人 Neo4j 图' : '';
   $('graph-sync').hidden = item.graph_state !== 'remove_pending' && (!eligible || item.graph_state === 'synced');
+  if (memoryVersion === 2 && item.v2_state) {
+    const types = item.v2_state.types || [];
+    const archived = item.v2_state.working_archived?.length || 0;
+    const summary = [types.length ? 'HGP v2 · ' + types.map(type => routeNames[type] || '工作状态').join('、') : '',
+      archived ? `已归档 ${archived} 个 Todo 工作状态` : ''].filter(Boolean);
+    $('detail-graph-status').textContent = summary.join(' · ');
+    $('graph-sync').hidden = true;
+  }
   const preview = memoryPreview(item);
   const extracted = item.draft?.body || '';
   $('detail-text').textContent = preview || '暂无可检索正文，可打开原件查看。';
@@ -239,6 +254,10 @@ function detail(item) {
   if (item.url && /^https?:\/\//i.test(item.url)) { const a = document.createElement('a'); a.href = item.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = '打开来源链接 ↗'; $('detail-links').append(a); }
   if (item.name) { const a = document.createElement('a'); a.href = '/api/files/' + item.id; a.download = item.name; a.textContent = '下载原件 ↗'; $('detail-links').append(a); }
   if (!$('detail').open) $('detail').showModal();
+  if (syncMessage) {
+    $('detail-sync-status').hidden = false;
+    $('detail-sync-status').textContent = syncMessage;
+  }
   if (item.ocr) renderOCR(item.ocr);
   else if (item.name && (newRecord || extractionComplete)) {
     api('/api/memories/' + item.id).then(({ item: complete }) => {
@@ -261,7 +280,9 @@ $('feedback-form').onsubmit = async event => {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     if ($('detail').open && current?.id === id) {
       detail(item);
-      $('feedback-status').textContent = '已保存更正并更新归类。';
+      $('feedback-status').textContent = memoryVersion === 2 && item.v2_state?.types?.length
+        ? '已更新收件箱。已生成的 HGP v2 记忆保留原始提取结果。'
+        : '已保存更正并更新归类。';
     }
     resetPersonalPortrait();
     await reload();
@@ -302,7 +323,17 @@ $('capture-form').onsubmit = async event => {
   const form = new FormData(); for (const key of ['title', 'text', 'note', 'source_app']) form.set(key, $(key).value);
   if (file) form.set('file', file);
   $('save').disabled = true; $('save').textContent = '正在上传并保存…';
-  try { const result = await api('/api/memories', { method: 'POST', body: form }); $('capture-form').reset(); clearPhoto(); tab('library'); $('search').value = ''; semanticQuery = ''; await reload(); resetPersonalPortrait(); notice(result.message); detail(result.item); }
+  try {
+    const result = await api('/api/memories', { method: 'POST', body: form });
+    $('capture-form').reset();
+    clearPhoto();
+    tab('library');
+    $('search').value = '';
+    semanticQuery = '';
+    resetPersonalPortrait();
+    detail(result.item, result.message);
+    await reload();
+  }
   catch (error) { notice(error.message + '，输入已保留，可以重试'); }
   finally { $('save').disabled = false; $('save').textContent = '保存记忆'; }
 };
@@ -397,7 +428,7 @@ async function loadGraph(reset = false) {
         $('graph-technical').hidden = false;
         $('graph-technical').open = false;
         $('graph-technical-data').textContent = JSON.stringify(fields, null, 2);
-        const source = node.properties.source_id;
+        const source = node.properties.source_id || (database === 'v2-episodic' ? node.properties.episode_id : null);
         $('graph-source').hidden = !source;
         $('graph-source').onclick = source ? async () => {
           try {
@@ -742,10 +773,7 @@ async function displayExperiment(path, target, status, loading) {
   experimentRequests.set(target, request);
   target.replaceChildren();
   const search = target.id === 'experiment-search-results';
-  if (search) {
-    $('experiment-answer').hidden = true;
-    $('experiment-answer-text').textContent = '';
-  }
+  if (search) clearExperimentAnswer();
   status.textContent = path ? loading : '';
   if (!path) return;
   try {
@@ -759,15 +787,15 @@ async function displayExperiment(path, target, status, loading) {
       return { ...episode, anchor };
     }) : profile.episodic;
     const sections = [
-      ['喜欢什么、了解什么', profile.semantic.map(fact => ({
+      ['semantic', '喜欢什么、了解什么', profile.semantic.map(fact => ({
         text: (semanticRelationNames.get(fact.relation) || fact.relation) + ' · ' + fact.entity,
         date: fact.source_timestamp,
         graphDate: fact.date,
         source: (fact.evidence || []).join('、'),
         original: fact.source_text,
       }))],
-      ['做过什么', episodes],
-      ['记下了哪些做法', profile.procedural.map(rule => ({
+      ['episodic', '做过什么', episodes],
+      ['procedural', '记下了哪些做法', profile.procedural.map(rule => ({
         title: rule.title,
         text: [
           ...([].concat(rule.if_conditions || rule.if_condition || []).filter(Boolean).map(condition => '适用情况：' + condition)),
@@ -776,21 +804,21 @@ async function displayExperiment(path, target, status, loading) {
         date: rule.source_timestamp, showTimestamp: true, source: rule.meta?.source_message_id,
         original: rule.source_text,
       }))],
-      ['任务进行到哪一步', profile.working.map(state => ({
+      ['working', '任务进行到哪一步', profile.working.map(state => ({
         text: state.content?.text || state.state_name, date: state.timestamp, source: state.source_episode_id,
         relatedEpisode: state.related_episode,
       }))],
     ];
     if (search) {
-      const count = sections.reduce((total, [, entries]) => total + entries.length, 0);
+      const count = sections.reduce((total, [, , entries]) => total + entries.length, 0);
       const result = count ? '显示 ' + count + ' 条匹配记录。' : '没有找到匹配记录。试试补充一点上下文。';
       const fallback = profile.query_extraction && profile.query_extraction !== 'succeeded'
         ? 'DeepSeek 查询提取暂不可用，本次事件使用本地检索。' : '';
       status.textContent = [result, fallback, status.textContent].filter(Boolean).join(' ');
-      if (!count) return;
+      if (!count && !answer_ticket) return;
     }
     const visible = target.id === 'experiment-profile' ? sections.slice(0, 2) : sections;
-    for (const [label, entries] of visible) {
+    for (const [kind, label, entries] of visible) {
       const heading = document.createElement('h3');
       heading.textContent = label;
       target.append(heading);
@@ -801,7 +829,7 @@ async function displayExperiment(path, target, status, loading) {
       }
       for (const entry of entries) {
         const article = document.createElement('article');
-        article.className = 'memory-record';
+        article.className = search ? 'memory-record answer-reference answer-' + kind : 'memory-record';
         if (entry.anchor) article.id = entry.anchor;
         if (entry.title) {
           const name = document.createElement('strong');
@@ -859,20 +887,99 @@ async function displayExperiment(path, target, status, loading) {
   }
 }
 
+const attributionKinds = {
+  episodic: '事件', semantic: '偏好与事实', procedural: '做法与规则', working: '任务状态',
+  fragmented: '碎片记忆（Fragmented）',
+};
+
+function clearExperimentAnswer() {
+  $('experiment-answer').hidden = true;
+  for (const id of ['experiment-answer-legend', 'experiment-answer-text', 'experiment-answer-sources']) {
+    $(id).hidden = true;
+    $(id).replaceChildren();
+  }
+  $('experiment-answer-status').textContent = '';
+}
+
+function renderExperimentAnswer(answer) {
+  const body = $('experiment-answer-text');
+  // The server renders Markdown with raw HTML and images disabled.
+  if (typeof answer.html === 'string') body.innerHTML = answer.html;
+  else body.append(flowElement('p', 'answer-plain', answer.text));
+  body.hidden = false;
+
+  const legend = $('experiment-answer-legend');
+  for (const [kind, label] of Object.entries(attributionKinds)) {
+    legend.append(flowElement('li', 'answer-chip answer-' + kind, label));
+  }
+  legend.hidden = false;
+
+  const panel = $('experiment-answer-sources');
+  const sources = (answer.sources || []).filter(source => Object.hasOwn(attributionKinds, source.kind));
+  if (!sources.length) return;
+  const cards = new Map();
+  const list = flowElement('div', 'answer-reference-list');
+  panel.append(flowElement('h4', '', '引用的记忆'), list);
+  panel.hidden = false;
+  for (const source of sources) {
+    const card = flowElement('article', 'answer-reference answer-source answer-' + source.kind);
+    card.tabIndex = -1;
+    const heading = flowElement('h5', '', '[' + source.id + '] · ' + attributionKinds[source.kind]);
+    const date = source.timestamp || source.originals?.[0]?.timestamp;
+    const meta = [date?.replace('T', ' '), source.source_app].filter(Boolean);
+    card.append(heading);
+    if (meta.length) card.append(flowElement('p', 'hint', meta.join(' · ')));
+    card.append(flowElement('p', 'answer-source-excerpt', source.text));
+    if (source.originals?.length) {
+      const originals = flowElement('details', 'answer-originals');
+      originals.append(flowElement('summary', '', '查看原始记录'));
+      for (const record of source.originals) {
+        const role = ({user: '用户', assistant: '助手', system: '应用记录'})[record.role];
+        const label = [record.timestamp?.replace('T', ' '), role, record.id].filter(Boolean).join(' · ');
+        originals.append(flowElement('p', 'hint', label), flowElement('pre', '', record.text));
+      }
+      card.append(originals);
+    } else if (source.source_ids?.length) {
+      card.append(flowElement('p', 'hint', '原始记录编号 ' + source.source_ids.join('、')));
+    }
+    list.append(card);
+    cards.set(source.id, { card, kind: source.kind });
+  }
+
+  let activeCard = null;
+  for (const marker of body.querySelectorAll('[data-memory-reference]')) {
+    const id = marker.dataset.memoryReference;
+    const reference = cards.get(id);
+    if (!reference) continue;
+    const button = flowElement('button', 'answer-chip answer-' + reference.kind, marker.textContent);
+    button.type = 'button';
+    button.setAttribute('aria-label', '查看 ' + id + ' ' + attributionKinds[reference.kind]);
+    button.onclick = () => {
+      activeCard?.classList.remove('answer-source-active');
+      activeCard = reference.card;
+      activeCard.classList.add('answer-source-active');
+      activeCard.focus({ preventScroll: true });
+      activeCard.scrollIntoView({ block: 'nearest' });
+    };
+    marker.replaceWith(button);
+  }
+}
+
 async function loadExperimentAnswer(ticket, target, request) {
   const generation = authGeneration;
   const currentSearch = () => request === experimentRequests.get(target) && generation === authGeneration;
   $('experiment-answer').hidden = false;
-  const text = $('experiment-answer-text');
-  text.textContent = '正在根据检索到的记忆回答…';
+  const status = $('experiment-answer-status');
+  status.textContent = '正在根据检索到的记忆回答…';
   try {
     const { answer } = await api('/api/admin/experiment-answer', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }),
     });
     if (!currentSearch()) return;
-    text.textContent = answer.status === 'ready' ? answer.text : '暂时无法生成回答，可以查看下方检索结果。';
+    status.textContent = answer.status === 'ready' ? '' : '暂时无法生成回答，可以查看下方检索结果。';
+    if (answer.status === 'ready') renderExperimentAnswer(answer);
   } catch (error) {
-    if (currentSearch()) text.textContent = error.message;
+    if (currentSearch()) status.textContent = error.message;
   }
 }
 

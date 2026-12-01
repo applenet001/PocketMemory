@@ -1,8 +1,10 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from classifier import InboxClassifier
+from classifier import InboxClassifier, classifier_threshold
 
 
 class ClassifierTests(unittest.TestCase):
@@ -70,3 +72,38 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(result['source'], 'deepseek')
         self.assertTrue(result['uncertain'])
         self.assertIsNone(result['label'])
+
+    def test_feedback_batches_are_persistent_and_account_scoped(self):
+        classifier = InboxClassifier()
+        classifier.router = Mock()
+        classifier.router.train.return_value = {'weight': [], 'bias': []}
+        examples = [(str(i), f'Example {i}', ['episodic', 'procedural'], True) for i in range(101)]
+        with TemporaryDirectory() as folder:
+            alice = Path(folder) / 'alice' / 'feedback.pt'
+            bob = Path(folder) / 'bob' / 'feedback.pt'
+            classifier.retrain(alice, examples[:49])
+            self.assertFalse(alice.exists())
+            classifier.router.train.side_effect = RuntimeError('training unavailable')
+            with self.assertRaises(RuntimeError):
+                classifier.retrain(alice, examples[:50])
+            self.assertFalse(alice.exists())
+            classifier.router.train.side_effect = None
+            classifier.retrain(alice, examples[:50])
+            classifier.router.train.assert_called_with(examples[:50])
+            self.assertEqual(classifier.load_state(alice)['round'], 1)
+            classifier.router.train.reset_mock()
+            classifier.retrain(alice, examples[:99])
+            classifier.retrain(bob, examples[:49])
+            self.assertFalse(bob.exists())
+            classifier.router.train.assert_not_called()
+
+            restarted = InboxClassifier()
+            restarted.router = classifier.router
+            restarted.retrain(alice, examples)
+            state = restarted.load_state(alice)
+            self.assertEqual(state['round'], 2)
+            self.assertEqual(set(state['trained_ids']), {row[0] for row in examples[:100]})
+            restarted.router.train.assert_called_once_with(examples[:100])
+            self.assertEqual(classifier_threshold(0), .9)
+            self.assertEqual(classifier_threshold(state['round']), .8144)
+            self.assertEqual(classifier_threshold(100), .5)

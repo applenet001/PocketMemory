@@ -31,9 +31,12 @@
     <button type="submit">搜索</button>
   </form>
   <p id="experiment-search-status" role="status"></p>
-  <section id="experiment-answer" class="portrait-note" aria-labelledby="experiment-answer-title" hidden>
+  <section id="experiment-answer" aria-labelledby="experiment-answer-title" hidden>
     <h3 id="experiment-answer-title">根据记忆回答</h3>
-    <p id="experiment-answer-text" role="status"></p>
+    <p id="experiment-answer-status" role="status"></p>
+    <ul id="experiment-answer-legend" class="answer-legend" aria-label="引用颜色图例" hidden></ul>
+    <div id="experiment-answer-text" class="answer-markdown" hidden></div>
+    <section id="experiment-answer-sources" aria-label="回答引用的记忆" hidden></section>
   </section>
   <div id="experiment-search-results"></div>
 </section>
@@ -110,10 +113,11 @@
     <li>添加一张「获取 URL 内容」卡片，地址填上方接收地址，方法选 <code>POST</code>。标头名填 <code>Authorization</code>，值填 <code>Bearer 你的个人访问密钥</code>，保留中间的空格。</li>
     <li>请求体选「表单」，添加名为 <code>file</code> 的字段，类型选「文件」，值选「快捷指令输入」。</li>
     <li>可在请求前用「询问输入」填写来源 App，再把答案放入表单的 <code>source_app</code> 文本字段。</li>
+    <li>在「获取 URL 内容」后加「获取词典值」，从「URL 的内容」读取 <code>message</code>。再加「显示通知」，通知内容选这一步的「词典值」。</li>
     <li>每次分享一项。到「记忆库」查看草稿，也可以在详情里补充正文或更正标签。</li>
   </ol>
   <h3>分享 Safari 链接或选中的文字</h3>
-  <p>快捷指令的输入类型选 URL 和文本。先用「获取输入中的文本」读取快捷指令输入，再向同一地址发 <code>POST</code>，使用同一 <code>Authorization</code> 标头。请求体选「表单」，添加 <code>text</code> 文本字段，值选转换后的文本。可用「获取词典值」读取并显示返回的 <code>message</code>。</p>
+  <p>快捷指令的输入类型选 URL 和文本。先用「获取输入中的文本」读取快捷指令输入，再向同一地址发 <code>POST</code>，使用同一 <code>Authorization</code> 标头。请求体选「表单」，添加 <code>text</code> 文本字段，值选转换后的文本。通知沿用上方的「获取词典值」和「显示通知」。</p>
   <details>
   <summary>直接上传单张图片或循环上传多个文件</summary>
   <h3>单张照片或截图</h3>
@@ -122,7 +126,7 @@
   <ol>
     <li>新建「存图片到 PocketMemory」。在编辑器底部点 ⓘ，开启「在共享表单中显示」，接收类型选择图像。</li>
     <li>添加「获取 URL 内容」，填图片接收地址，方法选 <code>POST</code>。添加标头 <code>Authorization</code>，值填 <code>Bearer 你的个人访问密钥</code>，中间保留一个空格。</li>
-    <li>请求体选「文件」，值选「快捷指令输入」。添加「显示结果」，输入选「URL 的内容」。</li>
+    <li>请求体选「文件」，值选「快捷指令输入」。添加「显示通知」，通知内容直接选「URL 的内容」。</li>
     <li>在截图预览或「照片」里打开一张图，点「分享」，选「存图片到 PocketMemory」。</li>
   </ol>
   <h3>PDF、其他文件或多张照片</h3>
@@ -131,19 +135,20 @@
     <li>添加「重复每一项」，输入选「快捷指令输入」。把「获取 URL 内容」放在循环里，填上方接收地址，再把方法设为 <code>POST</code>。</li>
     <li>添加标头 <code>Authorization</code>，值填 <code>Bearer 你的个人访问密钥</code>，中间保留一个空格。</li>
     <li>请求体选「表单」，添加名为 <code>file</code> 的字段，类型选「文件」，值选「重复项目」。</li>
-    <li>在循环里添加「获取词典值」，从「URL 的内容」读取 <code>message</code>，再用「显示结果」显示它。</li>
+    <li>在循环里添加「获取词典值」，从「URL 的内容」读取 <code>message</code>，再用「显示通知」显示它。</li>
     <li>打开「照片」，选一张截图，点「分享」并向下滚动，选择「存到 PocketMemory」。首次运行时允许连接电脑。收到保存成功提示后，到「记忆库」查看。</li>
   </ol>
   </details>
   <p class="hint">若分享菜单里没看到快捷指令，检查快捷指令的输入类型与当前分享内容是否匹配。每位用户填写自己的个人密钥。</p>
   <h3>连接不上？</h3>
-  <p>确认电脑没休眠、地址没有变化、手机没有使用访客 Wi-Fi。Windows 防火墙如果询问，只允许 Python 访问“专用网络”。当前局域网 HTTP 没有传输加密。</p>
+  <p>确认电脑没休眠、地址没有变化、手机没有使用访客 Wi-Fi。Windows 防火墙如果询问，只允许 Python 访问“专用网络”。使用 HTTPS 时，iPhone 需要安装并信任电脑生成的本地 CA 证书。</p>
 </section>
 </div><footer>POCKETMEMORY · 你的内容，你来保留。</footer>
 <div id="status" role="status" aria-live="polite" hidden></div>
 <dialog id="detail">
   <div class="detail-head"><span class="eyebrow">记忆详情</span><button id="close" class="secondary">关闭</button></div>
   <h2 id="detail-title"></h2>
+  <p id="detail-sync-status" class="badge" role="status" hidden></p>
   <p id="detail-date" class="hint"></p>
   <p id="detail-source-app" class="hint"></p>
   <p id="detail-status" class="hint"></p>

@@ -4,12 +4,15 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from accounts import Accounts, graph_namespace
+from experiment_answer import render_answer
+from experiment_search import answer_sources
 from server import Store, make_server
 
 
@@ -285,17 +288,47 @@ class MultiUserTests(unittest.TestCase):
 
     def test_eval_answer_uses_server_side_context_from_the_same_search(self):
         path = '/api/admin/experiment-answer'
-        with patch('server.read_profile', return_value={'episodic': [], 'qa_context': 'Selected HGP memories'}), \
+        sources = [{'id': 'episodic 1', 'kind': 'episodic', 'text': 'Selected HGP memory'}]
+        with patch('server.read_profile', return_value={'episodic': [], 'qa_context': 'Selected HGP memories',
+                                                        'qa_sources': sources}), \
                 patch('server.answer_question', return_value={'status': 'ready', 'text': 'Answer'}) as answer:
             _, result, _ = self.request('/api/admin/experiment-search?user=experiment-a&q=question', self.owner_key)
             self.assertNotIn('qa_context', result['profile'])
+            self.assertNotIn('qa_sources', result['profile'])
             ticket = result['answer_ticket']
             self.assertTrue(ticket)
             self.assertEqual(self.request(path, self.key_a, {'ticket': ticket})[0], 403)
             self.assertEqual(self.request(path, self.owner_key, {'ticket': 'z' * 32})[0], 404)
             answer.assert_not_called()
-            self.assertEqual(self.request(path, self.owner_key, {'ticket': ticket, 'context': 'client text'})[0], 200)
-            answer.assert_called_once_with('question', 'Selected HGP memories')
+            self.assertEqual(self.request(path, self.owner_key,
+                                         {'ticket': ticket, 'context': 'client text', 'sources': []})[0], 200)
+            answer.assert_called_once_with('question', 'Selected HGP memories', sources)
+
+    def test_markdown_citations_use_the_numbered_entries_from_the_same_search(self):
+        entries = [
+            SimpleNamespace(content=text, metadata={'kind': kind})
+            for kind, text in [('semantic', '能坐30-60分钟'), ('episodic', '[2024-10-01] 到酒店'),
+                               ('semantic', '预算封顶'), ('none', '待补充')]
+        ]
+        sources = answer_sources(entries)
+        self.assertEqual([source['id'] for source in sources],
+                         ['semantic 1', 'episodic 1', 'semantic 2', 'fragmented 1'])
+        markdown = ('## 住宿\n\n1. **住在办公地附近** [episodic 1]\n'
+                    '2. 保留取消选项 [semantic 2] [semantic 99]\n\n'
+                    '| 项目 | 参考 |\n| --- | --- |\n| 晚餐 | [semantic 1] |\n\n'
+                    '`[fragmented 1]` <script>bad()</script> ![sample](https://example.com/image.png)')
+        result = render_answer(markdown, sources)
+        html = result['html']
+        self.assertIn('<h2>住宿</h2>', html)
+        self.assertIn('<ol>', html)
+        self.assertIn('<strong>住在办公地附近</strong>', html)
+        self.assertIn('<table>', html)
+        self.assertIn('<span data-memory-reference="episodic 1">[episodic 1]</span>', html)
+        self.assertNotIn('semantic 99', html)
+        self.assertIn('<code>[fragmented 1]</code>', html)
+        self.assertIn('&lt;script&gt;', html)
+        self.assertNotIn('<img', html)
+        self.assertEqual([source['id'] for source in result['sources']], ['episodic 1', 'semantic 2', 'semantic 1'])
 
     def test_sessions_logout_rotation_and_disable(self):
         status, _, headers = self.request('/api/login', value={'token': self.key_a})

@@ -9,23 +9,34 @@ FILENAMES = {'working': 'state_trajectory.json', 'procedural': 'procedural_rules
 
 
 class LocalMemories:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, exclude_v2=False):
         self.root = Path(root).resolve()
+        self.exclude_v2 = exclude_v2
 
     def write_uploads(self, items):
         self.root.mkdir(parents=True, exist_ok=True)
-        working, rules = {}, []
+        working, rules, todo_nodes = {}, [], {}
         for item in reversed(items):
+            identity = item['id']
+            todo = item.get('todo') or (item.get('v2_state') or {}).get('todo') or {}
+            task = todo.get('todo_id')
+            completed = todo.get('is_completed')
+            if task and completed:
+                for node in todo_nodes.pop(task, []):
+                    node['is_active'] = False
+                    node['archive_trigger'] = {'message_id': identity, 'event_timestamp': item['created']}
             result = item.get('classification') or {}
             if result.get('status') != 'classified' or result.get('uncertain'):
                 continue
-            identity = item['id']
             content = memory_evidence(item) or item['title']
-            if result.get('working_state'):
-                working[identity] = {'nodes': [{
+            if result.get('working_state') and not completed:
+                node = {
                     'node_id': identity, 'state_name': item['title'], 'content': content,
                     'timestamp': item['created'], 'source_episode_id': identity,
-                    'is_active': True}], 'transitions': []}
+                    'is_active': True}
+                working[identity] = {'nodes': [node], 'transitions': []}
+                if task:
+                    todo_nodes.setdefault(task, []).append(node)
             if 'procedural' in memory_labels(result):
                 rules.append({'id': identity, 'title': item['title'], 'source_text': content,
                               'if_conditions': [], 'then_steps': [], 'version': 1,
@@ -46,7 +57,10 @@ class LocalMemories:
             path = candidate.resolve()
             if not path.is_relative_to(self.root) or not path.is_file():
                 continue
-            relative = path.relative_to(self.root).as_posix()
+            relative_path = path.relative_to(self.root)
+            if self.exclude_v2 and relative_path.parts[0] == 'v2':
+                continue
+            relative = relative_path.as_posix()
             result.append({'id': hashlib.sha256(relative.encode()).hexdigest(),
                            'label': relative, 'kind': kind})
         return sorted(result, key=lambda item: item['label'])
@@ -67,7 +81,7 @@ class LocalMemories:
                 # Same current-state convention as StateTrajectoryGraph: latest active node.
                 latest = nodes[-1] if nodes and nodes[-1].get('is_active', True) else None
                 fields = ('node_id', 'state_name', 'timestamp', 'duration_seconds',
-                          'source_episode_id', 'content', 'is_active', 'priority')
+                          'source_episode_id', 'content', 'is_active', 'priority', 'archive_trigger')
                 selected = nodes[-limit:] if limit is not None else nodes
                 visible = [{key: node.get(key) for key in fields} for node in selected]
                 ids = {node['node_id'] for node in visible}

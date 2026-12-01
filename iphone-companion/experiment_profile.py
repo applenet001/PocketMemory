@@ -13,6 +13,7 @@ from experiment_search import search_run
 
 RUN = Path(__file__).resolve().parents[1] / 'outputs/mobilemem-qwen/hgp-history-time-qa'
 DATASET = RUN.parents[2] / 'data/text/mobilemem_data.json'
+PINNED_DATASET = RUN.parents[1] / 'v2/mobilemem-text-989ba009.json'
 RECENT_K = 5
 GRAPH_SCOPE_PATTERN = re.compile(r'hgp_[0-9a-f]{64}')
 _config_lock = Lock()
@@ -37,10 +38,12 @@ def _read_dataset(path, modified):
 
 
 def dataset_samples():
-    try:
-        return _read_dataset(DATASET, DATASET.stat().st_mtime_ns)
-    except (OSError, ValueError):
-        return []
+    for path in (DATASET, PINNED_DATASET):
+        try:
+            return _read_dataset(path, path.stat().st_mtime_ns)
+        except (OSError, ValueError):
+            continue
+    return []
 
 
 @lru_cache(maxsize=16)
@@ -220,8 +223,10 @@ def read_profile(user, query=''):
     semantic_error = False
     query_extraction = None
     qa_context = None
+    qa_sources = []
     if query:
-        result, working_matches, query_extraction, qa_context = search_run(run_config, folder, user, query, scope=namespace)
+        result, working_matches, query_extraction, qa_context, qa_sources = search_run(
+            run_config, folder, user, query, scope=namespace)
         facts = [{'relation': fact['relation'], 'entity': fact['entity'],
                   'date': fact.get('last_seen_at') or fact.get('created_at'),
                   'evidence': fact.get('evidence_ids'), 'score': fact.get('similarity')}
@@ -247,6 +252,22 @@ def read_profile(user, query=''):
             semantic_error = True
     episodes_by_source = {episode['source']: episode for episode in episodes if episode['source']}
     messages = source_messages(user)
+    for source in qa_sources:
+        originals = []
+        for identity in source['source_ids']:
+            if identity in messages:
+                record = messages[identity]
+                text, date, role = record.get('content'), record.get('timestamp'), record.get('role')
+            elif identity in episodes_by_source:
+                record = episodes_by_source[identity]
+                text, date, role = record['text'], record['date'], None
+            else:
+                continue
+            if isinstance(text, str) and text.strip():
+                originals.append({'id': identity, 'text': text, 'timestamp': date, 'role': role})
+            if len(originals) == 2:
+                break
+        source['originals'] = originals
     for fact in facts:
         evidence = []
         for source in fact['evidence'] or []:
@@ -281,4 +302,5 @@ def read_profile(user, query=''):
         'semantic_error': semantic_error,
         'query_extraction': query_extraction,
         'qa_context': qa_context,
+        'qa_sources': qa_sources,
     }

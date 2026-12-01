@@ -17,7 +17,7 @@ class CompanionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.store = Store(self.temp.name)
         self.token = 'test-token-' * 4
-        self.server = make_server(self.store, self.token, background=False)
+        self.server = make_server(self.store, self.token, port=0, background=False)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.url = 'http://127.0.0.1:' + str(self.server.server_port)
@@ -54,7 +54,10 @@ class CompanionTests(unittest.TestCase):
         payload = {'text': 'https://example.com/sushi', 'note': '周六和朋友去日料餐厅'}
         status, first = self.request('/api/memories', payload)
         self.assertEqual(status, 201)
-        self.assertEqual(self.request('/api/memories', payload)[0], 200)
+        self.assertEqual(first['message'], '已同步到 PocketMemory')
+        status, duplicate = self.request('/api/memories', payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(duplicate['message'], '这条记忆已在 PocketMemory 中')
         self.assertEqual(Store(self.temp.name).get(first['item']['id'])['note'], payload['note'])
         self.assertEqual(len(self.store.list('日料')), 1)
         self.assertEqual(len(self.store.list('不存在的关键词xyz')), 0)
@@ -68,6 +71,7 @@ class CompanionTests(unittest.TestCase):
                 b'Content-Type: text/plain\r\n\r\nremember the library\r\n--boundary--\r\n')
         status, result = self.request('/api/memories', body, headers={'Content-Type': 'multipart/form-data; boundary=boundary'})
         self.assertEqual(status, 201)
+        self.assertEqual(result['message'], '已同步到 PocketMemory')
         item = result['item']
         self.assertEqual(item['name'], 'notes.txt')
         self.assertEqual(item['source_app'], 'Notes')
@@ -119,7 +123,7 @@ class CompanionTests(unittest.TestCase):
         with patch.object(Store, 'extract', return_value=('行程', '图片已保存', [])):
             status, result = self.request(path, screenshot, headers={'Content-Type': 'application/octet-stream'})
             self.assertEqual(status, 201)
-            self.assertEqual(result.decode('utf-8'), '已保存到 PocketMemory')
+            self.assertEqual(result.decode('utf-8'), '已同步到 PocketMemory')
             self.assertEqual(self.request(path, screenshot)[0], 200)
             status, result = self.request('/api/memories', screenshot, headers={'Content-Type': 'application/octet-stream'})
             self.assertEqual(status, 200, result)
@@ -136,7 +140,7 @@ class CompanionTests(unittest.TestCase):
             with self.subTest(content=content), patch.object(Store, 'extract', return_value=('截图正文', '图片已保存', [])):
                 status, result = self.request(path, {'shared_base64': base64.encodebytes(content).decode()})
                 self.assertEqual(status, 201)
-                self.assertEqual(result.decode(), '已保存到 PocketMemory')
+                self.assertEqual(result.decode(), '已同步到 PocketMemory')
         items = self.store.list()
         self.assertIn(link, {item['url'] for item in items})
         self.assertIn(text, {item['text'] for item in items})

@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 import uuid
 from contextlib import contextmanager
-from graph import LocalGraph, PERSONAL_VIEWS
+from graph import LocalGraph, PERSONAL_VIEWS, V2_VIEWS
 from local_memory import LocalMemories
 from accounts import Accounts, graph_namespace
 from experiment_profile import (ExperimentConfigUnavailable, evaluated_user_names, evaluated_users,
@@ -36,12 +36,13 @@ from semantic_search import MAX_QUERY_LENGTH, search_meaning
 from memory_draft import (MEMORY_LABELS, make_draft, memory_body, memory_evidence, memory_labels,
                           ocr_lines, readable_lines)
 from classifier import InboxClassifier
+from v2_memory import CompanionV2, shortcut_fields
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'vendor'))
 MAX_BODY = 30 * 1024 * 1024
 MAX_FILE = 20 * 1024 * 1024
-MEMORY_COLUMNS = 'id,created,title,text,note,url,name,mime,status,classification,graph_state,processing,source_app,draft,feedback'
+MEMORY_COLUMNS = 'id,created,title,text,note,url,name,mime,status,classification,graph_state,processing,source_app,draft,feedback,v2_state,todo'
 
 
 def shared_image_name(content):
@@ -86,6 +87,7 @@ class Store:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = self.root / 'memories.sqlite3'
+        self.classifier_state = self.root / 'classifier' / 'feedback.pt'
         self.ocr_lock = threading.Lock()
         self.graph_lock = threading.Lock()
         self.ocr = None
@@ -93,7 +95,7 @@ class Store:
             db.execute('CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, created TEXT, title TEXT, text TEXT, note TEXT, url TEXT, name TEXT, mime TEXT, status TEXT, digest TEXT UNIQUE, content BLOB)')
             db.execute('BEGIN IMMEDIATE')
             columns = {column['name'] for column in db.execute('PRAGMA table_info(memories)')}
-            for column in ('classification', 'graph_state', 'processing', 'source_app', 'draft', 'ocr', 'feedback'):
+            for column in ('classification', 'graph_state', 'processing', 'source_app', 'draft', 'ocr', 'feedback', 'v2_state', 'todo'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE memories ADD COLUMN {column} TEXT')
             db.execute('CREATE TABLE IF NOT EXISTS memory_feedback (memory_id TEXT, revision INTEGER, event TEXT NOT NULL, PRIMARY KEY (memory_id, revision))')
@@ -167,14 +169,15 @@ class Store:
                 return '', '图片识别失败，原件已保存，可补充说明', []
         return '', '原件已保存，此格式暂无正文提取', []
 
-    def add(self, text='', note='', content=None, name='', title='', source_app='', defer=False):
+    def add(self, text='', note='', content=None, name='', title='', source_app='', defer=False, v2_state=None, todo=None):
         text, note, title = str(text).strip(), str(note).strip(), str(title).strip()
         if not isinstance(source_app, str) or len(source_app.strip()) > 120:
             raise ValueError('来源 App 必须是 120 字以内的文本')
         source_app = source_app.strip()
         if len(text) > 200000 or len(note) > 10000 or len(title) > 300:
             raise ValueError('文字、备注或标题过长')
-        if not text and not content:
+        todo = todo or (v2_state or {}).get('todo', {})
+        if not text and not content and not todo.get('is_completed'):
             raise ValueError('请分享文字、链接或文件')
         if content and len(content) > MAX_FILE:
             raise ValueError('单个文件不能超过 20 MB')
@@ -182,6 +185,8 @@ class Store:
         if content and not name:
             name = 'attachment.bin'
         parts = [text, note, name, source_app] if source_app else [text, note, name]
+        if todo:
+            parts.append(todo)
         digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode() + (content or b'')).hexdigest()
         with self.connect() as db:
             row = db.execute('SELECT id FROM memories WHERE digest=?', (digest,)).fetchone()
@@ -193,16 +198,18 @@ class Store:
         if url:
             status = '链接已保存；未自动抓取网页正文'
         item = dict(id=uuid.uuid4().hex, created=datetime.now(timezone.utc).isoformat(),
-                    title=title or name or text[:80], text=text, note=note, url=url, source_app=source_app,
+                    title=title or name or text[:80] or 'Todo 完成记录', text=text, note=note, url=url, source_app=source_app,
                     name=name, mime=mimetypes.guess_type(name)[0] or 'application/octet-stream',
                     status=status, digest=digest)
         draft = None if defer and content else make_draft(item, extracted)
         item['text'] = '\n'.join(filter(None, (text, extracted)))[:200000]
         with self.connect() as db:
             cursor = db.execute('''INSERT OR IGNORE INTO memories
-                (id,created,title,text,note,url,name,mime,status,digest,content,processing,source_app,draft,ocr)
-                VALUES (:id,:created,:title,:text,:note,:url,:name,:mime,:status,:digest,:content,:processing,:source_app,:draft,:ocr)''',
+                (id,created,title,text,note,url,name,mime,status,digest,content,processing,source_app,draft,ocr,v2_state,todo)
+                VALUES (:id,:created,:title,:text,:note,:url,:name,:mime,:status,:digest,:content,:processing,:source_app,:draft,:ocr,:v2_state,:todo)''',
                 {**item, 'content': content, 'draft': json.dumps(draft) if draft else None, 'ocr': json.dumps(blocks) if blocks else None,
+                 'v2_state': json.dumps(v2_state) if v2_state is not None else None,
+                 'todo': json.dumps(todo) if todo else None,
                  'processing': 'extract' if defer and content else 'queued' if defer else None})
             inserted = cursor.rowcount == 1
             row = db.execute('SELECT id FROM memories WHERE digest=?', (digest,)).fetchone()
@@ -217,7 +224,7 @@ class Store:
     @staticmethod
     def decode(row):
         record = dict(row)
-        for field in ('classification', 'draft', 'feedback', 'ocr'):
+        for field in ('classification', 'draft', 'feedback', 'ocr', 'v2_state', 'todo'):
             if record.get(field):
                 record[field] = json.loads(record[field])
         return record
@@ -227,14 +234,14 @@ class Store:
         retry_review = previous and previous.get('uncertain') and previous.get('fallback_status') != 'reviewed'
         if classifier is None or (previous and previous['status'] != 'failed' and not retry_review):
             return item
-        result = (classifier(item, self.feedback_examples()) if isinstance(classifier, InboxClassifier)
+        result = (classifier(item, self.classifier_state) if isinstance(classifier, InboxClassifier)
                   else classifier(item))
         with self.connect() as db:
             db.execute('UPDATE memories SET classification=? WHERE id=? AND classification IS ?',
                        (json.dumps(result), item['id'], json.dumps(previous) if previous else None))
         return self.get(item['id'])
 
-    def record_feedback(self, identity, payload):
+    def record_feedback(self, identity, payload, use_v2=False):
         if not isinstance(payload, dict) or 'label' not in payload or payload['label'] not in (*MEMORY_LABELS, None):
             raise ValueError('请选择有效的记忆标签')
         label = payload['label']
@@ -264,25 +271,32 @@ class Store:
             result = {'status': 'classified', 'source': 'user', 'uncertain': False,
                       'label': label, 'labels': labels, 'working_state': feedback['working_state']}
             graph_state = item['graph_state']
-            if self.graph_eligible({'classification': result}):
+            v2_state = item['v2_state']
+            if use_v2 and v2_state is not None:
+                graph_state = None
+                if not v2_state.get('types') and correction['text']:
+                    v2_state.pop('prediction', None)
+                    v2_state['complete'] = False
+            elif self.graph_eligible({'classification': result}):
                 graph_state = 'pending'
             elif graph_state:
                 graph_state = 'remove_pending'
             db.execute('INSERT INTO memory_feedback VALUES (?, ?, ?)', (identity, feedback['revision'],
                        json.dumps({**feedback, 'previous_classification': item['classification']})))
-            db.execute('UPDATE memories SET feedback=?,classification=?,graph_state=? WHERE id=?',
-                       (json.dumps(feedback), json.dumps(result), graph_state, identity))
+            db.execute('UPDATE memories SET feedback=?,classification=?,graph_state=?,v2_state=? WHERE id=?',
+                       (json.dumps(feedback), json.dumps(result), graph_state,
+                        json.dumps(v2_state) if v2_state is not None else None, identity))
         return self.get(identity)
 
     def feedback_examples(self):
         with self.connect() as db:
             items = [self.decode(row) for row in db.execute(
-                f'SELECT {MEMORY_COLUMNS} FROM memories WHERE feedback IS NOT NULL ORDER BY id')]
+                f'SELECT {MEMORY_COLUMNS} FROM memories WHERE feedback IS NOT NULL ORDER BY created, id')]
         examples = []
         for item in items:
-            evidence = memory_evidence(item)
+            evidence = memory_evidence(item).strip()
             if evidence:
-                examples.append((evidence, item['feedback']['label'], item['feedback']['working_state']))
+                examples.append((item['id'], evidence, memory_labels(item['feedback']), item['feedback']['working_state']))
         return tuple(examples)
 
     @staticmethod
@@ -349,18 +363,34 @@ class Store:
                 ranked.append((score, item))
         return [item for _, item in sorted(ranked, key=lambda pair: pair[0], reverse=True)]
 
-    def delete(self, identity):
+    def delete(self, identity, use_v2=False):
         with self.connect() as db:
             deleted = db.execute('DELETE FROM memories WHERE id=?', (identity,)).rowcount > 0
             db.execute('DELETE FROM memory_feedback WHERE memory_id=?', (identity,))
-        self.sync_local()
+        self.sync_local(use_v2)
         return deleted
 
-    def sync_local(self):
-        LocalMemories(self.root / 'hgp' / 'uploads').write_uploads(self.list())
+    def sync_local(self, use_v2=False):
+        LocalMemories(self.root / 'hgp' / 'uploads').write_uploads(
+            [item for item in self.list() if not use_v2 or item['v2_state'] is None])
 
-    def workflows(self):
-        reader = LocalMemories(self.root / 'hgp')
+    def sync_v2(self, identity, backend, user_id):
+        with self.graph_lock:
+            item = self.get(identity)
+            if not item or item['v2_state']['complete']:
+                return
+
+            def checkpoint(state):
+                with self.connect() as db:
+                    db.execute("UPDATE memories SET v2_state=? WHERE id=?", (json.dumps(state), identity))
+
+            result = backend.ingest(self.root / 'hgp' / 'v2', user_id, item, checkpoint)
+            with self.connect() as db:
+                db.execute("UPDATE memories SET v2_state=?,classification=?,processing='complete' WHERE id=?",
+                           (json.dumps(item['v2_state']), json.dumps(result), identity))
+
+    def workflows(self, use_v2=False):
+        reader = LocalMemories(self.root / 'hgp', exclude_v2=not use_v2)
         records = {item['id'] for item in self.list()}
         groups, rules = [], []
         for source in reader.sources('working'):
@@ -371,7 +401,8 @@ class Store:
                 groups.append(group)
         for source in reader.sources('procedural'):
             for rule in reader.read('procedural', source['id'])['rules']:
-                identity = (rule.get('meta') or {}).get('source_id')
+                meta = rule.get('meta') or {}
+                identity = meta.get('message_id') or meta.get('source_id')
                 rule['upload_id'] = identity if identity in records else None
                 rules.append(rule)
         groups.sort(key=lambda group: max((node.get('timestamp') or '' for node in group['nodes']), default=''), reverse=True)
@@ -379,7 +410,8 @@ class Store:
         return {'working': groups, 'procedural': rules}
 
 
-def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classifier=None, upload_graph=None, background=True):
+def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classifier=None, upload_graph=None,
+                background=True, v2_backend=None, legacy_v2_backend=None):
     answers = SearchAnswers()
     accounts = Accounts(store.root, token)
     stores = {'owner': store}
@@ -388,11 +420,30 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
     scheduled = set()
     jobs_lock = threading.Lock()
 
+    def train_on_feedback(personal):
+        try:
+            classifier.retrain(personal.classifier_state, personal.feedback_examples())
+        except Exception as error:
+            logging.warning('Personal feedback training failed (%s)', type(error).__name__)
+
+    def schedule_training(personal, user_id):
+        if v2_backend or not isinstance(classifier, InboxClassifier):
+            return
+        if background:
+            key = (str(personal.root), None)
+            with jobs_lock:
+                if key not in scheduled:
+                    scheduled.add(key)
+                    jobs.put((personal, None, user_id))
+        else:
+            train_on_feedback(personal)
+
     def process(personal, identity, user_id):
         item = personal.get(identity, file=True)
         if not item:
             return
-        if item['processing'] == 'extract':
+        extracted = item['processing'] == 'extract'
+        if extracted:
             text, status, blocks = personal.extract(item['content'], item['name'])
             draft = make_draft(item, text)
             with personal.connect() as db:
@@ -401,13 +452,21 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                            WHERE id=? AND processing='extract'""",
                            ('\n'.join(filter(None, (item['text'], text)))[:200000], status, json.dumps(draft),
                             json.dumps(blocks) if blocks else None, identity))
+        if v2_backend and item['v2_state'] is not None:
+            if not item['v2_state']['complete']:
+                with personal.connect() as db:
+                    db.execute("UPDATE memories SET processing='syncing' WHERE id=?", (identity,))
+                personal.sync_v2(identity, v2_backend, user_id)
+            return
         with personal.connect() as db:
             db.execute("UPDATE memories SET processing='classifying' WHERE id=?", (identity,))
         item = personal.get(identity)
         if item:
+            if not v2_backend and extracted and item['feedback'] and isinstance(classifier, InboxClassifier):
+                train_on_feedback(personal)
             personal.classify(item, classifier)
         with personal.graph_lock:
-            personal.sync_local()
+            personal.sync_local(bool(v2_backend))
         with personal.connect() as db:
             db.execute("UPDATE memories SET processing='syncing' WHERE id=?", (identity,))
         personal.sync_graph(identity, upload_graph, graph_namespace(user_id))
@@ -423,6 +482,14 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                 jobs.task_done()
                 return
             personal, identity, user_id = job
+            if identity is None:
+                with jobs_lock:
+                    scheduled.discard((str(personal.root), identity))
+                try:
+                    train_on_feedback(personal)
+                finally:
+                    jobs.task_done()
+                continue
             try:
                 process(personal, identity, user_id)
             except Exception as error:
@@ -437,7 +504,12 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
 
     def schedule(personal, identity, user_id):
         if not background:
-            process(personal, identity, user_id)
+            try:
+                process(personal, identity, user_id)
+            except Exception:
+                with personal.connect() as db:
+                    db.execute("UPDATE memories SET processing='failed' WHERE id=?", (identity,))
+                raise
         else:
             key = (str(personal.root), identity)
             with jobs_lock:
@@ -454,7 +526,10 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
         with stores_lock:
             if user['id'] not in stores:
                 stores[user['id']] = Store(store.root / 'users' / user['id'])
-                for item in stores[user['id']].list():
+                schedule_training(stores[user['id']], user['id'])
+                for item in reversed(stores[user['id']].list()):
+                    if v2_backend and item['v2_state'] is None:
+                        continue
                     schedule(stores[user['id']], item['id'], user['id'])
             return stores[user['id']]
 
@@ -560,7 +635,7 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                 return self.send(401, {'error': '请使用自己的访问密钥登录'})
             personal = user_store(self.user)
             if parsed.path == '/api/me':
-                return self.send(200, {'user': self.user})
+                return self.send(200, {'user': self.user, 'memory_version': 2 if v2_backend else 1})
             if parsed.path == '/api/admin/users':
                 if self.user['role'] != 'admin':
                     return self.send(403, {'error': '仅管理员可以管理用户'})
@@ -585,12 +660,14 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                     if search:
                         profile = read_profile(selected, query)
                         context = profile.pop('qa_context', None)
-                        ticket = answers.remember(self.user['id'], query, context)
+                        ticket = answers.remember(self.user['id'], query, context, profile.pop('qa_sources', []))
                         return self.send(200, {'profile': profile, 'answer_ticket': ticket})
                     if portrait:
                         evidence = experiment_evidence(read_profile(selected))
                         return self.send(200, {'portrait': generate_portrait('experiment:' + selected, evidence)})
-                    return self.send(200, {'profile': read_profile(selected)})
+                    profile = read_profile(selected)
+                    profile.pop('qa_sources', None)
+                    return self.send(200, {'profile': profile})
                 except ValueError:
                     return self.send(400, {'error': '实验用户无效或记录格式异常'})
                 except ExperimentConfigUnavailable as exc:
@@ -626,7 +703,7 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                 return self.send(200, {'schema': 'pocketmemory.share.v1', 'user_id': self.user['id'], 'items': personal.list()}, extra={'Content-Disposition': 'attachment; filename="pocketmemory.json"'})
             if parsed.path == '/api/workflows':
                 try:
-                    return self.send(200, personal.workflows())
+                    return self.send(200, personal.workflows(bool(v2_backend)))
                 except (ValueError, TypeError, KeyError, OSError):
                     return self.send(503, {'error': '任务与流程暂时无法读取，请稍后刷新。'})
             if parsed.path == '/api/local-memory':
@@ -634,7 +711,8 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                 kind = params.get('kind', ['working'])[0]
                 identity = params.get('source', [''])[0]
                 try:
-                    reader = LocalMemories() if self.user['role'] == 'admin' else LocalMemories(personal.root / 'hgp')
+                    reader = (LocalMemories() if self.user['role'] == 'admin' else
+                              LocalMemories(personal.root / 'hgp', exclude_v2=not v2_backend))
                     return self.send(200, reader.read(kind, identity) if identity else {'sources': reader.sources(kind)})
                 except (ValueError, TypeError, KeyError):
                     return self.send(400, {'error': '来源无效或记忆文件格式不正确，请检查原始数据。'})
@@ -646,9 +724,13 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                     namespace = params.get('namespace', [''])[0]
                     database = params.get('database', ['episodic'])[0]
                     experiment_user = params.get('user', [''])[0]
-                    if database not in PERSONAL_VIEWS and self.user['role'] != 'admin':
+                    if database not in (*PERSONAL_VIEWS, *V2_VIEWS) and self.user['role'] != 'admin':
                         return self.send(403, {'error': '仅管理员可以查看实验图'})
                     allowed = graph_namespace(self.user['id']) if database in PERSONAL_VIEWS else None
+                    if database in V2_VIEWS:
+                        if not v2_backend or experiment_user:
+                            return self.send(400, {'error': '这个视图只读取当前账号的 HGP v2 记忆'})
+                        allowed = v2_backend.namespace(personal.root / 'hgp' / 'v2', self.user['id'])
                     if experiment_user:
                         if self.user['role'] != 'admin' or database in PERSONAL_VIEWS:
                             return self.send(403, {'error': '这个视图不支持指定实验用户'})
@@ -714,8 +796,7 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                     saved = answers.get(self.user['id'], ticket)
                     if saved is None:
                         return self.send(404, {'error': '这次搜索已过期，请重新搜索。'})
-                    question, context = saved
-                    return self.send(200, {'answer': answer_question(question, context)})
+                    return self.send(200, {'answer': answer_question(*saved)})
                 match = re.fullmatch(r'/api/memories/([a-f0-9]{32})/(classify|graph-sync)', path)
                 if match:
                     personal = user_store(self.user)
@@ -728,10 +809,16 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                 match = re.fullmatch(r'/api/memories/([a-f0-9]{32})/feedback', path)
                 if match:
                     personal = user_store(self.user)
-                    if not personal.record_feedback(match[1], json.loads(self.read_body())):
+                    item = personal.record_feedback(match[1], json.loads(self.read_body()), bool(v2_backend))
+                    if not item:
                         return self.send(404, {'error': '记忆不存在'})
+                    if v2_backend and item['v2_state'] is not None:
+                        if not item['v2_state']['complete']:
+                            schedule(personal, item['id'], self.user['id'])
+                        return self.send(200, {'item': personal.get(match[1], detail=True)})
+                    schedule_training(personal, self.user['id'])
                     with personal.graph_lock:
-                        personal.sync_local()
+                        personal.sync_local(bool(v2_backend))
                     personal.sync_graph(match[1], upload_graph, graph_namespace(self.user['id']))
                     item = personal.get(match[1], detail=True)
                     return self.send(200, {'item': item}) if item else self.send(404, {'error': '记忆不存在'})
@@ -771,7 +858,7 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                         data = part.get_payload(decode=True) or b''
                         if filename is not None:
                             files.append((filename, data))
-                        elif field in {'text', 'note', 'title', 'file', 'source_app'}:
+                        elif field in {'text', 'note', 'title', 'file', 'source_app', 'todo_id', 'is_completed'}:
                             values['text' if field == 'file' else field] = data.decode('utf-8', errors='replace')
                     if len(files) > 1:
                         raise ValueError('每次分享一个文件；多个文件请在快捷指令中逐项重复')
@@ -792,13 +879,26 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
                         if payload.get('base64'):
                             values['content'] = base64.b64decode(payload['base64'], validate=True)
                     values['source_app'] = payload.get('source_app', '')
+                    for key in ('todo_id', 'is_completed'):
+                        if key in payload:
+                            values[key] = payload[key]
+                todo = shortcut_fields(values)
+                values.pop('todo_id', None)
+                values.pop('is_completed', None)
+                if todo:
+                    values['source_app'] = 'Todo'
+                if v2_backend:
+                    values['v2_state'] = {'complete': False, 'todo': todo}
+                elif todo:
+                    values['todo'] = todo
                 personal = user_store(self.user)
                 item, created = personal.add(**values, defer=background)
                 if item:
                     item = schedule(personal, item['id'], self.user['id'])
                 if not item:
                     return respond(404, {'error': '这条记忆已被删除'})
-                return respond(201 if created else 200, {'item': item, 'created': created, 'message': '已保存到 PocketMemory' if created else '这条记忆已存在'})
+                message = '已同步到 PocketMemory' if created else '这条记忆已在 PocketMemory 中'
+                return respond(201 if created else 200, {'item': item, 'created': created, 'message': message})
             except (ValueError, TypeError, KeyError) as exc:
                 return respond(400, {'error': str(exc)})
             except Exception:
@@ -813,12 +913,18 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
             personal = user_store(self.user)
             with personal.graph_lock:
                 item = personal.get(match[1])
+                old_backend = v2_backend or legacy_v2_backend
+                if old_backend and item and item['v2_state'] is not None:
+                    try:
+                        old_backend.delete(personal.root / 'hgp' / 'v2', self.user['id'], item)
+                    except Exception:
+                        return self.send(503, {'error': 'HGP v2 删除待重试，已保留源记录'})
                 if upload_graph and item and item['graph_state'] in {'synced', 'pending', 'remove_pending'}:
                     try:
                         upload_graph.delete_upload(graph_namespace(self.user['id']), item['id'])
                     except Exception:
                         return self.send(503, {'error': 'Neo4j 暂不可用，保留源记录以便稍后重试删除'})
-                return self.send(200, {'deleted': personal.delete(match[1])})
+                return self.send(200, {'deleted': personal.delete(match[1], bool(v2_backend))})
 
     class MemoryServer(ThreadingHTTPServer):
         def server_close(self):
@@ -826,13 +932,19 @@ def make_server(store, token, host='127.0.0.1', port=8766, secure=False, classif
             if background:
                 jobs.put(None)
                 processing_thread.join(timeout=2)
+            old_backend = v2_backend or legacy_v2_backend
+            if old_backend and (not background or not processing_thread.is_alive()):
+                old_backend.close()
 
     server = MemoryServer((host, port), Handler)
     if background:
         for user in accounts.list():
             personal = user_store(user)
             if user['id'] == 'owner':
-                for item in personal.list():
+                schedule_training(personal, user['id'])
+                for item in reversed(personal.list()):
+                    if v2_backend and item['v2_state'] is None:
+                        continue
                     schedule(personal, item['id'], user['id'])
     return server
 
@@ -855,7 +967,7 @@ def main():
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error('--tls-cert and --tls-key must be provided together')
     server = make_server(store, token, args.host, args.port, secure=bool(args.tls_cert),
-                         classifier=InboxClassifier(), upload_graph=LocalGraph())
+                         classifier=InboxClassifier(), upload_graph=LocalGraph(), legacy_v2_backend=CompanionV2())
     scheme = 'http'
     if args.tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
